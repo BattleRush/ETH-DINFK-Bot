@@ -1,5 +1,6 @@
 ﻿using Discord;
 using Discord.Commands;
+using Discord.Net;
 using Discord.Rest;
 using Discord.Webhook;
 using Discord.WebSocket;
@@ -8,6 +9,7 @@ using ETHBot.DataLayer.Data.Discord;
 using ETHBot.DataLayer.Data.Enums;
 using ETHDINFKBot.Data;
 using ETHDINFKBot.Helpers;
+using Microsoft.Extensions.Logging;
 using SkiaSharp;
 using System;
 using System.Collections.Generic;
@@ -16,6 +18,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace ETHDINFKBot.Handlers
@@ -39,23 +42,32 @@ namespace ETHDINFKBot.Handlers
         private BotChannelSetting ChannelSettings;
         private List<string> CommandInfos;
 
-        private HttpClient HttpClient;
+        private static ILogger _logger;
+        private static ILogger Logger => _logger ??= Program.Logger?.CreateLogger<MessageHandler>();
+        private static readonly HttpClient HttpClient = CreateHttpClient();
 
+        private static readonly object _keyValLock = new object();
         private static string FileBasePath = ""; // todo load from keyval
         private static List<ulong> ChannelIdsToDownload = new List<ulong>();
-        private static DateTimeOffset LastKeyValUpdate = DateTimeOffset.MinValue;
+        private static long _nextKeyValRefreshUtcTicks = 0;
+        private static readonly TimeSpan KeyValRefreshTtl = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan KeyValRetryBackoff = TimeSpan.FromMinutes(1);
+
+        private static HttpClient CreateHttpClient()
+        {
+            var client = new HttpClient();
+            client.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:122.0) Gecko/20100101 Firefox/122.0");
+            return client;
+        }
 
         public MessageHandler(SocketUserMessage socketMessage, List<string> commandList, BotChannelSetting channelSettings = null)
         {
-            HttpClient = new HttpClient();
-            HttpClient.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:122.0) Gecko/20100101 Firefox/122.0");
-
             SocketMessage = socketMessage;
 
             // verify what to do when these 2 cant be cast
             SocketGuildUser = socketMessage.Author as SocketGuildUser;
             SocketTextChannel = socketMessage.Channel as SocketTextChannel;
-            SocketCategoryChannel = SocketTextChannel.Category as SocketCategoryChannel;
+            SocketCategoryChannel = SocketTextChannel?.Category as SocketCategoryChannel;
             SocketThreadChannel = socketMessage.Channel as SocketThreadChannel;
             SocketGuildChannel = socketMessage.Channel as SocketGuildChannel;
 
@@ -88,16 +100,49 @@ namespace ETHDINFKBot.Handlers
 
         private void UpdateKeyVals()
         {
-            if(LastKeyValUpdate.AddMinutes(5) < DateTimeOffset.Now)
+            if (DateTimeOffset.UtcNow.UtcTicks < Volatile.Read(ref _nextKeyValRefreshUtcTicks))
+                return;
+
+            lock (_keyValLock)
             {
-                LastKeyValUpdate = DateTimeOffset.Now;
+                if (DateTimeOffset.UtcNow.UtcTicks < Volatile.Read(ref _nextKeyValRefreshUtcTicks))
+                    return;
 
-                // Load from DB (cache it)
-                var keyValueDBManager = DatabaseManager.KeyValueManager;
+                try
+                {
+                    // Load from DB (cache it)
+                    var keyValueDBManager = DatabaseManager.KeyValueManager;
 
-                FileBasePath = keyValueDBManager.Get<string>("ImageScrapeBasePath");
-                string imageScrapeChannelIdsString = keyValueDBManager.Get<string>("ImageScrapeChannelIds");
-                ChannelIdsToDownload = imageScrapeChannelIdsString.Split(',').Select(x => ulong.Parse(x)).ToList();
+                    string basePath = keyValueDBManager.Get<string>("ImageScrapeBasePath");
+                    string imageScrapeChannelIdsString = keyValueDBManager.Get<string>("ImageScrapeChannelIds");
+
+                    if (basePath != null)
+                        FileBasePath = basePath;
+
+                    bool loadedChannels = false;
+                    if (!string.IsNullOrWhiteSpace(imageScrapeChannelIdsString))
+                    {
+                        var parsedChannelIds = new List<ulong>();
+                        foreach (var rawId in imageScrapeChannelIdsString.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                        {
+                            if (ulong.TryParse(rawId, out ulong parsedId))
+                                parsedChannelIds.Add(parsedId);
+                            else
+                                Logger?.LogWarning("Invalid channel ID '{RawId}' in ImageScrapeChannelIds", rawId);
+                        }
+
+                        ChannelIdsToDownload = parsedChannelIds;
+                        loadedChannels = true;
+                    }
+
+                    var nextDelay = (basePath != null && loadedChannels) ? KeyValRefreshTtl : KeyValRetryBackoff;
+                    Volatile.Write(ref _nextKeyValRefreshUtcTicks, (DateTimeOffset.UtcNow + nextDelay).UtcTicks);
+                }
+                catch (Exception ex)
+                {
+                    Logger?.LogError(ex, "Failed to update cached key-value settings");
+                    Volatile.Write(ref _nextKeyValRefreshUtcTicks, (DateTimeOffset.UtcNow + KeyValRetryBackoff).UtcTicks);
+                }
             }
         }
 
@@ -113,7 +158,7 @@ namespace ETHDINFKBot.Handlers
             try
             {
                 EmoteDetection();
-                Autoreact();
+                await Autoreact();
                 MessagingInMemesChat();
                 //LiveInBestCanton();
                 await CheckVisWebsiteStatus();
@@ -596,7 +641,48 @@ External status site: [LINK](https://up.rkma.dev/status/vis)");
             }
         }
 
-        private async void Autoreact()
+        private async Task<bool> AddReactionWithRetryAsync(IEmote emote)
+        {
+            const int maxAttempts = 2;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                try
+                {
+                    await SocketMessage.AddReactionAsync(emote);
+                    return true;
+                }
+                catch (HttpException ex) when (ex.DiscordCode == DiscordErrorCode.UnknownMessage)
+                {
+                    // Message was quickly deleted -> stop trying to react
+                    return false;
+                }
+                catch (HttpException ex) when (ex.DiscordCode == DiscordErrorCode.ReactionBlocked)
+                {
+                    // Message author has blocked the bot -> stop trying to react
+                    Logger?.LogInformation("Reaction blocked on message {MessageId} in channel {ChannelId}", SocketMessage.Id, SocketGuildChannel?.Id);
+                    return false;
+                }
+                catch (HttpException ex) when (ex.DiscordCode == DiscordErrorCode.InsufficientPermissions || ex.DiscordCode == DiscordErrorCode.MissingPermissions)
+                {
+                    Logger?.LogWarning(ex, "Missing permissions to react on message {MessageId} in channel {ChannelId}", SocketMessage.Id, SocketGuildChannel?.Id);
+                    return false;
+                }
+                catch (Exception ex) when (attempt < maxAttempts && (ex is HttpRequestException || ex is TaskCanceledException || (ex is HttpException httpEx && (int)httpEx.HttpCode >= 500)))
+                {
+                    Logger?.LogWarning(ex, "Transient error adding reaction {Emote} to message {MessageId} (attempt {Attempt}/{MaxAttempts}), retrying...", emote, SocketMessage.Id, attempt, maxAttempts);
+                    await Task.Delay(500);
+                }
+                catch (Exception ex)
+                {
+                    Logger?.LogError(ex, "Failed to add reaction {Emote} to message {MessageId} in channel {ChannelId}", emote, SocketMessage.Id, SocketGuildChannel?.Id);
+                    return false;
+                }
+            }
+
+            return false;
+        }
+
+        private async Task Autoreact()
         {
             try
             {
@@ -620,36 +706,38 @@ External status site: [LINK](https://up.rkma.dev/status/vis)");
 
                     if (upvoteChannels.Contains(SocketGuildChannel.Id))
                     {
-                        await SocketMessage.AddReactionAsync(Emote.Parse($"<:this:{DiscordEmotes["this"]}>"));
-                        await SocketMessage.AddReactionAsync(Emote.Parse($"<:that:{DiscordEmotes["that"]}>"));
+                        if (!await AddReactionWithRetryAsync(Emote.Parse($"<:this:{DiscordEmotes["this"]}>")))
+                            return;
+                        if (!await AddReactionWithRetryAsync(Emote.Parse($"<:that:{DiscordEmotes["that"]}>")))
+                            return;
                     }
 
                     // this that reaction
                     List<ulong> pikaChannels = new List<ulong>()
-                {
-                    DiscordChannels["pullrequest"]
-                };
+                    {
+                        DiscordChannels["pullrequest"]
+                    };
 
                     if (pikaChannels.Contains(SocketGuildChannel.Id))
                     {
-                        await SocketMessage.AddReactionAsync(Emote.Parse($"<:pikashrugA:{DiscordEmotes["pikashrugA"]}>"));
+                        await AddReactionWithRetryAsync(Emote.Parse($"<:pikashrugA:{DiscordEmotes["pikashrugA"]}>"));
                     }
 
                     // awww reaction
                     List<ulong> awwChannels = new List<ulong>()
-                {
-                    DiscordChannels["serotonin"]
-                };
+                    {
+                        DiscordChannels["serotonin"]
+                    };
 
                     if (awwChannels.Contains(SocketGuildChannel.Id) && SocketMessage.Attachments.Count > 0)
                     {
-                        await SocketMessage.AddReactionAsync(Emote.Parse($"<:awww:{DiscordEmotes["awww"]}>"));
+                        await AddReactionWithRetryAsync(Emote.Parse($"<:awww:{DiscordEmotes["awww"]}>"));
                     }
                 }
             }
             catch (Exception ex)
             {
-                // If the message is quickly deleted an exception will be thrown -> Ignore
+                Logger?.LogError(ex, "Unexpected error in Autoreact for message {MessageId} in channel {ChannelId}", SocketMessage?.Id, SocketGuildChannel?.Id);
             }
         }
 
