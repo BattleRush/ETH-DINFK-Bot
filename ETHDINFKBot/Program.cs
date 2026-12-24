@@ -303,8 +303,7 @@ namespace ETHDINFKBot
 
         public static void LoadChannelSettings()
         {
-            // TODO load settings into cache
-            //BotChannelSettings = DatabaseManager.Instance().GetAllChannelSettings();
+            DatabaseManager.Instance().ReloadChannelSettingsCache();
         }
 
         public async Task MainAsync(string token)
@@ -1374,7 +1373,7 @@ namespace ETHDINFKBot
                 }
                 catch (Exception ex)
                 {
-                    // TODO LOG ERROR
+                    _logger.LogError(ex, "Error in MessageHandler for message {MessageId} in channel {ChannelId}", msg.Id, channelId);
                 }
 
                 //if (!m.Author.IsBot && !commandList.Any(i => i.Name.ToLower() == msg.Content.ToLower().Replace(".", "")) && await TryToParseEmoji(msg))

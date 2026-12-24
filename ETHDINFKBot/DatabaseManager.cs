@@ -15,6 +15,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Text;
+using System.Threading;
 
 namespace ETHDINFKBot
 {
@@ -27,6 +28,13 @@ namespace ETHDINFKBot
         private static DatabaseManager _instance;
         private static object syncLock = new object();
         private readonly ILogger _logger = new Logger<DiscordModule>(Program.Logger);
+
+        private static readonly object _channelSettingsCacheLock = new object();
+        private static volatile Dictionary<ulong, BotChannelSetting> _channelSettingsCache;
+        private static long _nextChannelSettingsRefreshUtcTicks = 0;
+        private static long _channelSettingsCacheVersion = 0;
+        private static readonly TimeSpan ChannelSettingsCacheTtl = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan ChannelSettingsInitialRetryBackoff = TimeSpan.FromSeconds(5);
 
         public static DatabaseManager Instance()
         {
@@ -1248,20 +1256,108 @@ namespace ETHDINFKBot
             }
         }
 
-        public BotChannelSetting GetChannelSetting(ulong channelId)
+        private static Dictionary<ulong, BotChannelSetting> BuildChannelSettingsCache(List<BotChannelSetting> allSettings)
         {
-            try
+            var cache = new Dictionary<ulong, BotChannelSetting>(allSettings.Count);
+            foreach (var setting in allSettings)
             {
-                using (ETHBotDBContext context = new ETHBotDBContext())
+                cache[setting.DiscordChannelId] = setting;
+            }
+            return cache;
+        }
+
+        public void ReloadChannelSettingsCache()
+        {
+            long version;
+            lock (_channelSettingsCacheLock)
+            {
+                version = ++_channelSettingsCacheVersion;
+            }
+
+            var allSettings = GetAllChannelSettings();
+            if (allSettings == null)
+            {
+                // Keep the last known good cache if the DB query failed, but retry promptly
+                lock (_channelSettingsCacheLock)
                 {
-                    return context.BotChannelSettings.SingleOrDefault(i => i.DiscordChannelId == channelId);
+                    if (_channelSettingsCacheVersion == version)
+                        Volatile.Write(ref _nextChannelSettingsRefreshUtcTicks, (DateTimeOffset.UtcNow + ChannelSettingsInitialRetryBackoff).UtcTicks);
+                }
+                return;
+            }
+
+            var cache = BuildChannelSettingsCache(allSettings);
+            lock (_channelSettingsCacheLock)
+            {
+                if (_channelSettingsCacheVersion == version)
+                {
+                    _channelSettingsCache = cache;
+                    Volatile.Write(ref _nextChannelSettingsRefreshUtcTicks, (DateTimeOffset.UtcNow + ChannelSettingsCacheTtl).UtcTicks);
                 }
             }
-            catch (Exception ex)
+        }
+
+        public BotChannelSetting GetChannelSetting(ulong channelId)
+        {
+            var cache = _channelSettingsCache;
+            long nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+
+            if (nowTicks >= Volatile.Read(ref _nextChannelSettingsRefreshUtcTicks))
             {
-                _logger.LogError(ex, ex.Message);
-                return null;
+                bool shouldRefresh = false;
+                long versionBeforeFetch = 0;
+
+                lock (_channelSettingsCacheLock)
+                {
+                    cache = _channelSettingsCache;
+                    nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+                    if (nowTicks >= Volatile.Read(ref _nextChannelSettingsRefreshUtcTicks))
+                    {
+                        // Reserve the refresh window before releasing the lock to avoid concurrent DB stampedes
+                        Volatile.Write(ref _nextChannelSettingsRefreshUtcTicks, (DateTimeOffset.UtcNow + ChannelSettingsCacheTtl).UtcTicks);
+                        versionBeforeFetch = _channelSettingsCacheVersion;
+                        shouldRefresh = true;
+                    }
+                }
+
+                if (shouldRefresh)
+                {
+                    var allSettings = GetAllChannelSettings();
+                    lock (_channelSettingsCacheLock)
+                    {
+                        if (allSettings != null)
+                        {
+                            if (_channelSettingsCacheVersion == versionBeforeFetch)
+                            {
+                                var newCache = BuildChannelSettingsCache(allSettings);
+                                _channelSettingsCache = newCache;
+                                cache = newCache;
+                            }
+                            else
+                            {
+                                // A newer explicit reload superseded this TTL refresh; read the newer cache
+                                cache = _channelSettingsCache;
+                            }
+                        }
+                        else if (_channelSettingsCache == null && _channelSettingsCacheVersion == versionBeforeFetch)
+                        {
+                            // Initial cache load failed; retry after a short backoff instead of waiting the full TTL
+                            Volatile.Write(ref _nextChannelSettingsRefreshUtcTicks, (DateTimeOffset.UtcNow + ChannelSettingsInitialRetryBackoff).UtcTicks);
+                        }
+                        else
+                        {
+                            cache = _channelSettingsCache;
+                        }
+                    }
+                }
             }
+
+            if (cache != null)
+            {
+                return cache.TryGetValue(channelId, out var cachedSetting) ? cachedSetting : null;
+            }
+
+            return null;
         }
 
         public DiscordRole GetDiscordRole(ulong roleId)
@@ -1462,8 +1558,8 @@ namespace ETHDINFKBot
             {
                 using (ETHBotDBContext context = new ETHBotDBContext())
                 {
-                    var channelSetting = GetChannelSetting(channelId);
-                    if (channelSetting == null)
+                    var settings = context.BotChannelSettings.SingleOrDefault(i => i.DiscordChannelId == channelId);
+                    if (settings == null)
                     {
                         context.BotChannelSettings.Add(new BotChannelSetting()
                         {
@@ -1473,8 +1569,6 @@ namespace ETHDINFKBot
                     }
                     else if (!onlyIfNew)
                     {
-                        var settings = context.BotChannelSettings.Single(i => i.DiscordChannelId == channelId);
-
                         if (permission > -1)
                             settings.ChannelPermissionFlags = permission;
 
@@ -1486,10 +1580,9 @@ namespace ETHDINFKBot
                             settings.ReachedOldestPreload = reachedEnd.Value;
                     }
                     context.SaveChanges();
-
-                    // TODO better way
-                    Program.LoadChannelSettings();
                 }
+
+                ReloadChannelSettingsCache();
             }
             catch (Exception ex)
             {

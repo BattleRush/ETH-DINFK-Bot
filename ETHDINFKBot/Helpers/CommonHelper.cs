@@ -106,14 +106,26 @@ namespace ETHDINFKBot.Helpers
 
         public static (BotChannelSetting Setting, bool Inherit) GetChannelSettingByChannelId(ulong channelId, bool recursive = true)
         {
-            var channelInfo = DatabaseManager.Instance().GetDiscordChannel(channelId);
             var channelSetting = DatabaseManager.Instance().GetChannelSetting(channelId);
+            if (channelSetting != null || !recursive)
+                return (channelSetting, false);
 
-            // If no setting found try until we reach a parent with some setting
-            if (channelSetting == null && channelInfo?.ParentDiscordChannelId != null && recursive)
-                return (GetChannelSettingByChannelId(channelInfo.ParentDiscordChannelId.Value).Setting, true);
+            // If no setting found, fall back to the parent category (using Discord's in-memory cache when available)
+            ulong? parentChannelId;
+            var discordChannel = Program.Client?.GetChannel(channelId);
+            if (discordChannel != null)
+            {
+                parentChannelId = (discordChannel as Discord.INestedChannel)?.CategoryId;
+            }
+            else
+            {
+                parentChannelId = DatabaseManager.Instance().GetDiscordChannel(channelId)?.ParentDiscordChannelId;
+            }
 
-            return (channelSetting, false);
+            if (parentChannelId != null && parentChannelId.Value != channelId)
+                return (GetChannelSettingByChannelId(parentChannelId.Value).Setting, true);
+
+            return (null, false);
         }
 
         public static (BotChannelSetting Setting, bool Inherit) GetChannelSettingByThreadId(ulong threadId)
