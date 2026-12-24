@@ -20,6 +20,15 @@ namespace ETHBot.DataLayer
     public class ETHBotDBContext : DbContext
     {
         private static bool _created = false;
+        private static readonly object _initLock = new object();
+        private static readonly Lazy<string> _cachedConnectionString = new Lazy<string>(() =>
+        {
+            var configuration = new ConfigurationBuilder()
+                  .AddJsonFile("appsettings.json", optional: false, reloadOnChange: false)
+                  .Build();
+
+            return configuration.GetConnectionString("ConnectionString_Full").ToString();
+        });
         private string ConnectionString = "";
         public static readonly ILoggerFactory loggerFactory = LoggerFactory.Create(builder =>
         {
@@ -30,18 +39,17 @@ namespace ETHBot.DataLayer
         {
             //dotnet ef migrations add InitialCreate --project ETHBot.DataLayer/  --startup-project ETHDINFKBot/ -v
 
-            var configuration = new ConfigurationBuilder()
-                  .AddJsonFile("appsettings.json", optional: false, reloadOnChange: false)
-                  .Build();
+            ConnectionString = _cachedConnectionString.Value;
 
-            ConnectionString = configuration.GetConnectionString("ConnectionString_Full").ToString();
-
-            if (!_created)
+            lock (_initLock)
             {
-                _created = true;
-                //Database.EnsureDeleted();
-                //Database.EnsureCreated();
-                Database.Migrate();
+                if (!_created)
+                {
+                    //Database.EnsureDeleted();
+                    //Database.EnsureCreated();
+                    Database.Migrate();
+                    _created = true;
+                }
             }
         }
         protected override void OnConfiguring(DbContextOptionsBuilder optionbuilder)
@@ -49,7 +57,8 @@ namespace ETHBot.DataLayer
             optionbuilder.UseLoggerFactory(loggerFactory)
             .UseMySql(
                 ConnectionString,
-                new MySqlServerVersion(new Version(10, 3, 31)))
+                new MySqlServerVersion(new Version(10, 3, 31)),
+                options => options.EnableRetryOnFailure())
             .EnableSensitiveDataLogging()
             .EnableDetailedErrors();
         }
